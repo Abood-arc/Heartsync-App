@@ -1,0 +1,153 @@
+rules_version = '2';
+
+// =============================================================================
+// HeartSync — Firestore security rules
+//
+// These rules assume each user's Firestore profile ID equals Firebase Auth UID
+// (e.g. sign in anonymously on first launch and use auth.currentUser.uid as
+// your "Your ID" everywhere). If you still use random user_mob_* strings that
+// are NOT auth UIDs, either migrate IDs or temporarily use the commented
+// "authenticated blanket" block at the bottom instead of the matches below.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isUser(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+
+    // Partner profile read: my doc links to them, or their doc links to me.
+    function isPairedWith(userId) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        (
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.pairedUserId == userId ||
+          (
+            exists(/databases/$(database)/documents/users/$(userId)) &&
+            get(/databases/$(database)/documents/users/$(userId)).data.pairedUserId == request.auth.uid
+          )
+        );
+    }
+
+    function sessionDoc(sid) {
+      return get(/databases/$(database)/documents/sessions/$(sid)).data;
+    }
+
+    function inSession(sid) {
+      return signedIn() && exists(/databases/$(database)/documents/sessions/$(sid)) &&
+        request.auth.uid in sessionDoc(sid).users;
+    }
+
+    // --- users/{userId} -------------------------------------------------------
+    match /users/{userId} {
+      allow read: if isUser(userId) || isPairedWith(userId);
+      allow create: if isUser(userId);
+      allow update: if isUser(userId);
+      allow delete: if false;
+
+      match /chats/{chatId} {
+        allow read, write: if isUser(userId);
+      }
+    }
+
+    // --- pairRequests/{id} ----------------------------------------------------
+    match /pairRequests/{requestId} {
+      allow create: if signedIn() &&
+        request.resource.data.fromId == request.auth.uid &&
+        request.resource.data.toId is string &&
+        request.resource.data.fromId != request.resource.data.toId &&
+        request.resource.data.status == 'pending';
+
+      allow read: if signedIn() &&
+        (resource.data.fromId == request.auth.uid || resource.data.toId == request.auth.uid);
+
+      allow update: if signedIn() &&
+        resource.data.toId == request.auth.uid &&
+        resource.data.status == 'pending';
+      allow delete: if false;
+    }
+
+    // --- sessions/{sessionId} + messages + strokes ----------------------------
+    match /sessions/{sessionId} {
+      allow read: if signedIn() && request.auth.uid in resource.data.users;
+
+      allow create: if signedIn() &&
+        request.resource.data.users is list &&
+        request.resource.data.users.size() == 2 &&
+        request.auth.uid in request.resource.data.users;
+
+      allow update: if signedIn() && request.auth.uid in resource.data.users;
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if inSession(sessionId);
+        allow create: if inSession(sessionId) &&
+          request.resource.data.senderId == request.auth.uid &&
+          request.resource.data.text is string;
+        allow update, delete: if false;
+      }
+
+      match /strokes/{strokeId} {
+        allow read: if inSession(sessionId);
+        allow create: if inSession(sessionId) &&
+          request.resource.data.senderId == request.auth.uid;
+        allow update: if inSession(sessionId) &&
+          resource.data.senderId == request.auth.uid;
+        allow delete: if inSession(sessionId) &&
+          resource.data.senderId == request.auth.uid;
+      }
+    }
+
+    // --- drawingEvents/{eventId} --------------------------------------------
+    match /drawingEvents/{eventId} {
+      allow read: if signedIn() &&
+        (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid);
+
+      allow create: if signedIn() &&
+        request.resource.data.senderId == request.auth.uid &&
+        request.resource.data.receiverId is string &&
+        request.resource.data.sessionId is string &&
+        request.resource.data.senderId != request.resource.data.receiverId;
+
+      allow update: if signedIn() && resource.data.receiverId == request.auth.uid;
+      allow delete: if signedIn() && resource.data.receiverId == request.auth.uid;
+    }
+
+    // --- chats/{chatId} (legacy room docs) ------------------------------------
+    match /chats/{chatId} {
+      allow read: if signedIn() && request.auth.uid in resource.data.participants;
+      allow create: if signedIn() && request.auth.uid in request.resource.data.participants;
+      allow update: if signedIn() && request.auth.uid in resource.data.participants;
+      allow delete: if false;
+    }
+
+    // --- messages/{messageId} (legacy top-level collection) -------------------
+    match /messages/{messageId} {
+      allow read: if signedIn() && (
+        resource.data.senderId == request.auth.uid ||
+        ('receiverId' in resource.data && resource.data.receiverId == request.auth.uid)
+      );
+      allow create: if signedIn() && request.resource.data.senderId == request.auth.uid;
+      allow update, delete: if false;
+    }
+  }
+}
+
+// =============================================================================
+// INTERIM (testing only): any signed-in user can read/write everything.
+// Replace the entire `service cloud.firestore { ... }` block above with this
+// if you have NOT migrated profile IDs to Firebase Auth UID yet:
+//
+// service cloud.firestore {
+//   match /databases/{database}/documents {
+//     match /{document=**} {
+//       allow read, write: if request.auth != null;
+//     }
+//   }
+// }
+// =============================================================================
